@@ -49,6 +49,8 @@ Syslog = Object clone {
         host = ahost
         (aport != nil) ifTrue { port = aport }
         socket = Socket udp()
+        name = System hostname
+        (name != nil) ifTrue { _host = name }
     }
 
     // --- helpers that need no sender: Syslog severity("warn"), Syslog priority(...) ---
@@ -82,24 +84,7 @@ Syslog = Object clone {
 
     // RFC 3339 UTC time ("2026-11-28T16:30:00Z") for Unix seconds
     timestamp(ts) {
-        days = ts / 86400
-        secs = ts - (days * 86400)
-        z = days + 719468                 // days since 0000-03-01
-        era = z / 146097
-        doe = z - (era * 146097)
-        yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
-        doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100))
-        mp = ((5 * doy) + 2) / 153
-        d = doy - (((153 * mp) + 2) / 5) + 1
-        m = mp + 3
-        (mp >= 10) ifTrue { m = mp - 9 }
-        y = yoe + (era * 400)
-        (m <= 2) ifTrue { y = y + 1 }
-        hh = secs / 3600
-        mm = (secs - (hh * 3600)) / 60
-        ss = secs - (hh * 3600) - (mm * 60)
-        two = { |n| "${n}" padLeft(2, "0") }
-        "${y}-${two(m)}-${two(d)}T${two(hh)}:${two(mm)}:${two(ss)}Z"
+        Date fromTimestamp(ts) iso8601
     }
 
     // --- sender settings (all return self, so they chain) ---

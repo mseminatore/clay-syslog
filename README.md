@@ -35,7 +35,7 @@ Severities are `emerg`, `alert`, `crit`, `error` (or `err`), `warn` (or `warning
 |--------|------|
 | `facility(name)` | the facility: `user` (the default), `daemon`, `auth`, `local0` to `local7`, and the rest of RFC 5424's names, or a number 0-23 |
 | `appName(name)` | the application name field |
-| `hostName(name)` | the hostname field (Clay has no hostname call, so this defaults to `-`, "unknown") |
+| `hostName(name)` | the hostname field; defaults to `System hostname` (or `-`, "unknown", if Clay can't tell) |
 
 Each message is one datagram: `<PRI>1 TIMESTAMP HOSTNAME APP-NAME - - - MESSAGE`, with the
 time in UTC. The process ID, message ID and structured data are sent as `-`.
@@ -54,8 +54,8 @@ Log warn("disk space low")     // sent as severity warning
 ```
 
 `Log`'s levels become syslog severities (`debug`, `info`, `warn`, `error`), and its prefix, if
-any, goes in front of the message. `Log output(nil)` goes back to the console. This needs a
-Clay whose `stdlib/log` has `output`.
+any, goes in front of the message. `Log output(nil)` goes back to the console. This needs
+Clay 0.3.15 or later.
 
 ## Receiving
 

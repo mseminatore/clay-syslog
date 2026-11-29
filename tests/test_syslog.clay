@@ -68,9 +68,11 @@ Test describe("formatting") {
         log close
     }
 
-    Test it("defaults the host and app name to -") {
+    Test it("defaults the host to this computer's name and the app name to -") {
         log = Syslog new("127.0.0.1", 514)
-        Test assertEqual(log formatAt(0, "error", "x"), "<11>1 1970-01-01T00:00:00Z - - - - - x")
+        host = System hostname
+        (host == nil) ifTrue { host = "-" }
+        Test assertEqual(log formatAt(0, "error", "x"), "<11>1 1970-01-01T00:00:00Z ${host} - - - - x")
         log close
     }
 
