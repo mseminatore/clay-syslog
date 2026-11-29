@@ -1,0 +1,261 @@
+// Tests for the syslog brick. Run them from the brick's directory:
+//   clay tests/test_syslog.clay
+// (a brick can be imported by its own name from inside its own directory)
+// They use stdlib/test, which comes with Clay: `Test run` prints a summary
+// and exits with status 1 if any test failed.
+//
+// The network tests send to a server in this same program on a free loopback
+// port, so they need no outside network.
+import("syslog")
+import("stdlib/log")
+import("stdlib/test")
+
+// a sender and a receiver wired together on loopback
+pair = {
+    server = SyslogServer new(0)
+    client = Syslog new("127.0.0.1", server port)
+    [client, server]
+}
+
+Test describe("Syslog helpers") {
+    Test it("severity takes names and numbers") {
+        Test assertEqual(Syslog severity("emerg"), 0)
+        Test assertEqual(Syslog severity("err"), 3)
+        Test assertEqual(Syslog severity("error"), 3)
+        Test assertEqual(Syslog severity("warn"), 4)
+        Test assertEqual(Syslog severity("warning"), 4)
+        Test assertEqual(Syslog severity("debug"), 7)
+        Test assertEqual(Syslog severity(5), 5)
+    }
+
+    Test it("severity rejects anything else") {
+        Test assertRaises({ Syslog severity("loud") })
+        Test assertRaises({ Syslog severity(8) })
+    }
+
+    Test it("facilityCode takes names and numbers") {
+        Test assertEqual(Syslog facilityCode("kern"), 0)
+        Test assertEqual(Syslog facilityCode("user"), 1)
+        Test assertEqual(Syslog facilityCode("local0"), 16)
+        Test assertEqual(Syslog facilityCode("local7"), 23)
+        Test assertEqual(Syslog facilityCode(3), 3)
+        Test assertRaises({ Syslog facilityCode("nope") })
+        Test assertRaises({ Syslog facilityCode(24) })
+    }
+
+    Test it("priority is facility * 8 + severity") {
+        Test assertEqual(Syslog priority("kern", "emerg"), 0)
+        Test assertEqual(Syslog priority("user", "notice"), 13)
+        Test assertEqual(Syslog priority("local4", "crit"), 162)
+    }
+
+    Test it("timestamp formats Unix seconds as UTC") {
+        Test assertEqual(Syslog timestamp(0), "1970-01-01T00:00:00Z")
+        Test assertEqual(Syslog timestamp(86399), "1970-01-01T23:59:59Z")
+        Test assertEqual(Syslog timestamp(1700000000), "2023-11-14T22:13:20Z")
+        // a leap day, and the day after the one at the end of February
+        Test assertEqual(Syslog timestamp(1709164800), "2024-02-29T00:00:00Z")
+        Test assertEqual(Syslog timestamp(1709251200), "2024-03-01T00:00:00Z")
+    }
+}
+
+Test describe("formatting") {
+    Test it("builds an RFC 5424 line") {
+        log = Syslog new("127.0.0.1", 514)
+        log appName("myapp") hostName("web1")
+        Test assertEqual(log formatAt(0, "info", "hello world"),
+            "<14>1 1970-01-01T00:00:00Z web1 myapp - - - hello world")
+        log close
+    }
+
+    Test it("defaults the host and app name to -") {
+        log = Syslog new("127.0.0.1", 514)
+        Test assertEqual(log formatAt(0, "error", "x"), "<11>1 1970-01-01T00:00:00Z - - - - - x")
+        log close
+    }
+
+    Test it("facility changes the priority") {
+        log = Syslog new("127.0.0.1", 514)
+        log facility("local0")
+        Test assertEqual(log formatAt(0, "warn", "x") startsWith("<132>1 "), true)
+        log close
+    }
+
+    Test it("rejects an unknown severity") {
+        log = Syslog new("127.0.0.1", 514)
+        Test assertRaises({ log formatAt(0, "loud", "x") })
+        log close
+    }
+}
+
+Test describe("parse") {
+    Test it("reads every field of an RFC 5424 message") {
+        m = Syslog parse("<165>1 2026-11-28T16:30:00Z web1 myapp 123 ID47 - disk space low")
+        Test assertEqual(m get("facility"), 20)
+        Test assertEqual(m get("severity"), 5)
+        Test assertEqual(m get("version"), 1)
+        Test assertEqual(m get("timestamp"), "2026-11-28T16:30:00Z")
+        Test assertEqual(m get("host"), "web1")
+        Test assertEqual(m get("app"), "myapp")
+        Test assertEqual(m get("procid"), "123")
+        Test assertEqual(m get("msgid"), "ID47")
+        Test assertEqual(m get("data"), nil)
+        Test assertEqual(m get("message"), "disk space low")
+    }
+
+    Test it("turns - into nil") {
+        m = Syslog parse("<14>1 - - - - - - hi")
+        Test assertEqual(m get("timestamp"), nil)
+        Test assertEqual(m get("host"), nil)
+        Test assertEqual(m get("app"), nil)
+        Test assertEqual(m get("message"), "hi")
+    }
+
+    Test it("keeps spaces and brackets in the message") {
+        m = Syslog parse("<14>1 - h a - - - a [b] c  d")
+        Test assertEqual(m get("message"), "a [b] c  d")
+    }
+
+    Test it("reads structured data") {
+        m = Syslog parse("<14>1 - h a - - [ex@1 k=\"v ]\"][two a=\"b\"] the message")
+        Test assertEqual(m get("data"), "[ex@1 k=\"v ]\"][two a=\"b\"]")
+        Test assertEqual(m get("message"), "the message")
+    }
+
+    Test it("accepts a message with no text") {
+        m = Syslog parse("<14>1 - h a - - -")
+        Test assertEqual(m get("message"), "")
+    }
+
+    Test it("keeps only priority and text for BSD-style syslog") {
+        m = Syslog parse("<34>Oct 11 22:14:15 mymachine su: failed")
+        Test assertEqual(m get("version"), 0)
+        Test assertEqual(m get("facility"), 4)
+        Test assertEqual(m get("severity"), 2)
+        Test assertEqual(m get("message"), "Oct 11 22:14:15 mymachine su: failed")
+    }
+
+    Test it("gives nil for something that is not syslog") {
+        Test assertEqual(Syslog parse("hello"), nil)
+        Test assertEqual(Syslog parse("<>1 x"), nil)
+        Test assertEqual(Syslog parse("<999>1 x"), nil)
+        Test assertEqual(Syslog parse(""), nil)
+    }
+
+    Test it("round-trips what format writes") {
+        log = Syslog new("127.0.0.1", 514)
+        log appName("app") hostName("h") facility("local3")
+        m = Syslog parse(log formatAt(1700000000, "warn", "all good"))
+        Test assertEqual(m get("facility"), 19)
+        Test assertEqual(m get("severity"), 4)
+        Test assertEqual(m get("timestamp"), "2023-11-14T22:13:20Z")
+        Test assertEqual(m get("host"), "h")
+        Test assertEqual(m get("app"), "app")
+        Test assertEqual(m get("message"), "all good")
+        log close
+    }
+}
+
+Test describe("sending and receiving") {
+    Test it("delivers a message to a server") {
+        p = pair()
+        p at(0) appName("t") hostName("box")
+        p at(0) send("warn", "over the wire")
+        m = p at(1) receive(2000)
+        Test assertTrue(m != nil)
+        Test assertEqual(m get("severity"), 4)
+        Test assertEqual(m get("app"), "t")
+        Test assertEqual(m get("host"), "box")
+        Test assertEqual(m get("message"), "over the wire")
+        Test assertEqual(m get("from"), "127.0.0.1")
+        p at(0) close
+        p at(1) close
+    }
+
+    Test it("receive gives nil when nothing arrives") {
+        server = SyslogServer new(0)
+        Test assertEqual(server receive(50), nil)
+        server close
+    }
+
+    Test it("the severity shortcuts send at their level") {
+        p = pair()
+        expected = [7, 6, 5, 4, 3, 2]
+        p at(0) debug("a")
+        p at(0) info("b")
+        p at(0) notice("c")
+        p at(0) warn("d")
+        p at(0) error("e")
+        p at(0) crit("f")
+        got = []
+        6 times { |i| got append(p at(1) receive(2000) get("severity")) }
+        Test assertEqual(got, expected)
+        p at(0) close
+        p at(1) close
+    }
+
+    Test it("a non-syslog datagram still arrives, with only raw and from") {
+        server = SyslogServer new(0)
+        raw = Socket udp()
+        raw sendTo("127.0.0.1", server port, "not syslog")
+        m = server receive(2000)
+        Test assertEqual(m get("raw"), "not syslog")
+        Test assertEqual(m get("severity"), nil)
+        raw close
+        server close
+    }
+
+    Test it("serve calls the block for each message until it breaks") {
+        p = pair()
+        p at(0) info("one")
+        p at(0) info("two")
+        seen = []
+        p at(1) serve { |m|
+            seen append(m get("message"))
+            (seen size == 2) ifTrue { break }
+        }
+        Test assertEqual(seen, ["one", "two"])
+        p at(0) close
+        p at(1) close
+    }
+}
+
+Test describe("stdlib/log") {
+    Test it("sink sends Log lines to syslog") {
+        p = pair()
+        Log level("debug") prefix("")
+        Log output(p at(0) sink)
+        Log info("from log")
+        Log warn("careful")
+        Log error("bad")
+        Log debug("detail")
+        Log output(nil)
+        got = []
+        4 times { |i|
+            m = p at(1) receive(2000)
+            sev = m get("severity")
+            text = m get("message")
+            got append("${sev}:${text}")
+        }
+        Test assertEqual(got, ["6:from log", "4:careful", "3:bad", "7:detail"])
+        Log level("info")
+        p at(0) close
+        p at(1) close
+    }
+
+    Test it("sink puts Log's prefix in front of the message") {
+        p = pair()
+        Log level("info") prefix("[web]")
+        Log output(p at(0) sink)
+        Log info("up")
+        Log output(nil)
+        Log prefix("")
+        m = p at(1) receive(2000)
+        Test assertEqual(m get("message"), "[web] up")
+        p at(0) close
+        p at(1) close
+    }
+}
+
+// run the test cases
+Test run

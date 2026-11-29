@@ -1,0 +1,8 @@
+{
+  "name": "syslog",
+  "version": "0.1.0",
+  "clay": ">=0.3.15",
+  "description": "Syslog (RFC 5424) over UDP: a sender that plugs into stdlib/log, a message parser, and a receiving server",
+  "main": "src/main.clay",
+  "deps": {}
+}

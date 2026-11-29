@@ -1,0 +1,279 @@
+// syslog -- syslog (RFC 5424) over UDP: send, parse and receive log messages
+//
+// Usage:
+//   import("syslog")
+//
+//   // send
+//   log = Syslog new("127.0.0.1", 5514)
+//   log appName("myapp") facility("local0")
+//   log warn("disk space low")
+//   log send("notice", "something worth noting")
+//
+//   // route stdlib/log through it (the block gets level, message, prefix)
+//   import("stdlib/log")
+//   Log output(log sink)
+//
+//   // receive
+//   server = SyslogServer new(5514)
+//   server serve { |m| (m get("host") + ": " + m get("message")) println }
+//
+// Messages travel as plain UDP datagrams: they can be lost, reordered or forged,
+// and nothing is encrypted. Servers listen on loopback unless you pass another host.
+//
+// Every brick shares one set of top-level names with the program that imports
+// it, so keep yours few and distinctive: typically just the objects you provide.
+
+// Sends syslog messages, and holds the names and numbers both sides share.
+Syslog = Object clone {
+    host = "127.0.0.1"
+    port = 514
+    socket = nil
+    _facility = 1          // user
+    _app = "-"
+    _host = "-"
+
+    _severities = #{
+        "emerg": 0, "alert": 1, "crit": 2, "error": 3, "err": 3,
+        "warning": 4, "warn": 4, "notice": 5, "info": 6, "debug": 7
+    }
+
+    _facilities = #{
+        "kern": 0, "user": 1, "mail": 2, "daemon": 3, "auth": 4, "syslog": 5,
+        "lpr": 6, "news": 7, "uucp": 8, "cron": 9, "authpriv": 10, "ftp": 11,
+        "local0": 16, "local1": 17, "local2": 18, "local3": 19,
+        "local4": 20, "local5": 21, "local6": 22, "local7": 23
+    }
+
+    // sender: Syslog new(host, port); port defaults to 514 (the standard syslog port)
+    init(ahost, aport) {
+        host = ahost
+        (aport != nil) ifTrue { port = aport }
+        socket = Socket udp()
+    }
+
+    // --- helpers that need no sender: Syslog severity("warn"), Syslog priority(...) ---
+
+    // a severity name ("warn", "error", ...) or number 0-7 as the number
+    severity(name) {
+        (name type == "Number") ifTrue {
+            ((name >= 0) && (name <= 7)) ifTrue { return name }
+            raise("Syslog severity: must be 0 to 7")
+        }
+        n = _severities get(name)
+        (n == nil) ifTrue { raise("Syslog severity: unknown '${name}'") }
+        n
+    }
+
+    // a facility name ("user", "local0", ...) or number 0-23 as the number
+    facilityCode(name) {
+        (name type == "Number") ifTrue {
+            ((name >= 0) && (name <= 23)) ifTrue { return name }
+            raise("Syslog facility: must be 0 to 23")
+        }
+        n = _facilities get(name)
+        (n == nil) ifTrue { raise("Syslog facility: unknown '${name}'") }
+        n
+    }
+
+    // the <PRI> number: facility * 8 + severity
+    priority(afacility, aseverity) {
+        (self facilityCode(afacility) * 8) + self severity(aseverity)
+    }
+
+    // RFC 3339 UTC time ("2026-11-28T16:30:00Z") for Unix seconds
+    timestamp(ts) {
+        days = ts / 86400
+        secs = ts - (days * 86400)
+        z = days + 719468                 // days since 0000-03-01
+        era = z / 146097
+        doe = z - (era * 146097)
+        yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
+        doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100))
+        mp = ((5 * doy) + 2) / 153
+        d = doy - (((153 * mp) + 2) / 5) + 1
+        m = mp + 3
+        (mp >= 10) ifTrue { m = mp - 9 }
+        y = yoe + (era * 400)
+        (m <= 2) ifTrue { y = y + 1 }
+        hh = secs / 3600
+        mm = (secs - (hh * 3600)) / 60
+        ss = secs - (hh * 3600) - (mm * 60)
+        two = { |n| "${n}" padLeft(2, "0") }
+        "${y}-${two(m)}-${two(d)}T${two(hh)}:${two(mm)}:${two(ss)}Z"
+    }
+
+    // --- sender settings (all return self, so they chain) ---
+
+    facility(name) {
+        _facility = self facilityCode(name)
+        self
+    }
+
+    appName(name) {
+        _app = name
+        self
+    }
+
+    hostName(name) {
+        _host = name
+        self
+    }
+
+    // the datagram for a message at Unix time ts:
+    //   <PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID STRUCTURED-DATA MSG
+    // (procid, msgid and structured data are sent as "-", the RFC's "not available")
+    formatAt(ts, aseverity, message) {
+        pri = (_facility * 8) + self severity(aseverity)
+        "<${pri}>1 ${self timestamp(ts)} ${_host} ${_app} - - - ${message}"
+    }
+
+    format(aseverity, message) {
+        self formatAt(Date now timestamp, aseverity, message)
+    }
+
+    // send a message at a severity: send("warn", "disk space low")
+    send(aseverity, message) {
+        socket sendTo(host, port, self format(aseverity, message))
+        self
+    }
+
+    debug(message)  { self send("debug", message) }
+    info(message)   { self send("info", message) }
+    notice(message) { self send("notice", message) }
+    warn(message)   { self send("warn", message) }
+    error(message)  { self send("error", message) }
+    crit(message)   { self send("crit", message) }
+
+    // A block for stdlib/log: Log output(log sink). The block gets (level, message,
+    // prefix); the prefix, if there is one, goes in front of the message.
+    sink() {
+        me = self
+        { |level, msg, prefix|
+            text = msg
+            ((prefix != nil) && (prefix != "")) ifTrue { text = prefix + " " + msg }
+            me send(level, text)
+        }
+    }
+
+    close() {
+        socket close()
+        self
+    }
+
+    // --- parsing ---
+
+    // Parse a received datagram into a Dict with "facility", "severity", "version",
+    // "timestamp", "host", "app", "procid", "msgid", "data" (structured data) and
+    // "message". Fields the sender left as "-" are nil. A line with a <PRI> but no
+    // RFC 5424 version (older BSD-style syslog) gets just facility, severity and
+    // message, with version 0. Anything without a <PRI> gives nil.
+    parse(text) {
+        (text startsWith("<")) ifFalse { return nil }
+        close = text indexOf(">")
+        ((close < 2) || (close > 4)) ifTrue { return nil }
+        pri = text slice(1, close) toInt
+        ((pri < 0) || (pri > 191)) ifTrue { return nil }
+        rest = text slice(close + 1, text length)
+
+        m = #{}
+        m set("facility", pri / 8)
+        m set("severity", pri - ((pri / 8) * 8))
+
+        // RFC 5424: a version digit and a space follow the priority
+        isNew = (rest length > 1) && (rest at(0) == "1") && (rest at(1) == " ")
+        isNew ifFalse {
+            m set("version", 0)
+            m set("message", rest)
+            return m
+        }
+        m set("version", 1)
+        rest = rest slice(2, rest length)
+
+        names = ["timestamp", "host", "app", "procid", "msgid"]
+        names each { |name|
+            sp = rest indexOf(" ")
+            word = rest
+            next = ""
+            (sp >= 0) ifTrue {
+                word = rest slice(0, sp)
+                next = rest slice(sp + 1, rest length)
+            }
+            rest = next
+            m set(name, word)
+            (word == "-") ifTrue { m set(name, nil) }
+        }
+
+        // structured data: "-" or one or more [..] groups (quotes and \ escape a ])
+        data = nil
+        (rest startsWith("[")) ifTrue {
+            i = 0
+            inQuote = false
+            done = false
+            { (i < rest length) && (done == false) } whileTrue {
+                c = rest at(i)
+                (c == "\\") ifTrue { i = i + 1 } ifFalse {
+                    (c == "\"") ifTrue { inQuote = (inQuote == false) }
+                    ((c == "]") && (inQuote == false)) ifTrue {
+                        ((i + 1 < rest length) && (rest at(i + 1) == "[")) ifFalse { done = true }
+                    }
+                }
+                i = i + 1
+            }
+            data = rest slice(0, i)
+            rest = rest slice(i, rest length)
+        } ifFalse {
+            (rest startsWith("-")) ifTrue { rest = rest slice(1, rest length) }
+        }
+        m set("data", data)
+        (rest startsWith(" ")) ifTrue { rest = rest slice(1, rest length) }
+        m set("message", rest)
+        m
+    }
+}
+
+// Receives syslog datagrams: SyslogServer new(port [, host]). The port defaults to 5514
+// (514 needs root on Unix; 0 picks a free port, see `port`), the host to loopback.
+// Pass "0.0.0.0" to accept messages from other machines.
+SyslogServer = Object clone {
+    socket = nil
+
+    init(aport, ahost) {
+        p = 5514
+        (aport != nil) ifTrue { p = aport }
+        h = "127.0.0.1"
+        (ahost != nil) ifTrue { h = ahost }
+        socket = Socket udp(p, h)
+    }
+
+    // the port it listens on
+    port() { socket localPort }
+
+    // Wait up to ms milliseconds for one message. Gives nil if none arrives, else
+    // the Dict from Syslog parse plus "from" and "fromPort" (the sender) and "raw"
+    // (the whole datagram). A datagram that isn't syslog has only those three.
+    receive(ms) {
+        ready = Socket select([socket], ms)
+        (ready size == 0) ifTrue { return nil }
+        got = socket receiveFrom(8192)
+        m = Syslog parse(got at(0))
+        (m == nil) ifTrue { m = #{} }
+        m set("raw", got at(0))
+        m set("from", got at(1))
+        m set("fromPort", got at(2))
+        m
+    }
+
+    // Call the block with each message as it arrives, until the block uses `break`.
+    serve(handler) {
+        { true } whileTrue {
+            m = self receive(500)
+            (m != nil) ifTrue { handler(m) }
+        }
+        self
+    }
+
+    close() {
+        socket close()
+        self
+    }
+}
